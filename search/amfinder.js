@@ -585,4 +585,166 @@ function usage() {
     "amfinder v3 — KazamaDev AM Preset Finder scraper (amfinder.web.id)\n" +
     "\n" +
     "Pemakaian:\n" +
-    "  node amfinde
+    "  node amfinder.js <link TikTok/YouTube atau kata kunci>\n" +
+    "  node amfinder.js <subcommand> [argumen]\n" +
+    "\n" +
+    "Subcommand:\n" +
+    "  explore [limit]     daftar video populer (gratis, tanpa token)\n" +
+    "  suggest <keyword>   saran keyword (gratis)\n" +
+    "  search <keyword>    cari preset + pindai video teratas\n" +
+    "  find <url>          cari link preset dari satu video\n" +
+    "  jelajah [limit]     jelajahi video (berbayar/token)\n" +
+    "\n" +
+    "Opsi:\n" +
+    "  --top N      pindai N video dari hasil pencarian (default 5; 'all')\n" +
+    "  --out file   tulis JSON ke file\n" +
+    "  --delay ms   jeda antar pemindaian (default 1500)\n" +
+    "  --quiet      tanpa log progres\n" +
+    "\n" +
+    "Contoh:\n" +
+    "  node amfinder.js https://vt.tiktok.com/ZSguSygCq/\n" +
+    "  node amfinder.js \"joana wanna wanna\" --top 3\n" +
+    "  node amfinder.js search \"dicari onty onty\"\n"
+  );
+}
+
+function parseArgs(argv) {
+  const flags = { top: TOP_DEFAULT, out: null, delay: DELAY_DEFAULT };
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--quiet") QUIET = true;
+    else if (a === "--top") {
+      const v = argv[++i];
+      flags.top = v === "all" ? Infinity : Math.max(0, parseInt(v, 10) || TOP_DEFAULT);
+    } else if (a === "--delay") {
+      const v = argv[++i];
+      flags.delay = Math.max(200, parseInt(v, 10) || DELAY_DEFAULT);
+    } else if (a === "--out") flags.out = argv[++i] || null;
+    else if (a === "--help" || a === "-h") flags.help = true;
+    else if (String(a).startsWith("--")) {
+      fail("Opsi tidak dikenal: " + a);
+      usage();
+      process.exit(2);
+    } else positional.push(a);
+  }
+  return { flags, positional };
+}
+
+function writeOut(obj, outPath) {
+  const json = JSON.stringify(obj, null, 2) + "\n";
+  if (outPath) {
+    try {
+      fs.writeFileSync(outPath, json, "utf8");
+      log("[i] hasil disimpan ke " + outPath);
+    } catch (e) {
+      fail("tidak dapat menulis file " + outPath + ": " + e.message);
+    }
+  }
+  process.stdout.write(json);
+}
+
+async function runFind(url, flags) {
+  const r = await apiFind(url);
+  const out = mapFindResult(r);
+  if (out.success) {
+    log("[✓] " + out.preset.length + " link preset ditemukan:");
+    out.link_preset.forEach((u) => log("     " + u));
+  } else {
+    log("[i] " + (out.pesan || "tidak ada preset ditemukan"));
+  }
+  return out;
+}
+
+async function runKeywordSearch(target, flags) {
+  const s = await apiSearch(target);
+  const items = s.items || [];
+  if (!items.length) {
+    return {
+      ...CREDIT,
+      success: false,
+      mode: "pencarian_kata_kunci",
+      input: target,
+      total_hasil: 0,
+      pesan: "Tidak ada video yang ditemukan untuk kata kunci ini."
+    };
+  }
+  const top = Number.isFinite(flags.top) ? Math.min(flags.top, items.length) : items.length;
+  log("[i] " + items.length + " video ditemukan. Memindai " + (top === Infinity ? items.length : top) + " video teratas.");
+  const scanned = [];
+  for (let i = 0; i < top; i++) {
+    const it = items[i];
+    log("[-] (" + (i + 1) + "/" + top + ") " + (it.handle || "") + " " + it.url);
+    try {
+      await sleep(flags.delay);
+      const r = await apiFind(it.url);
+      const entry = { no: i + 1, url: it.url, data: mapFindResult(r) };
+      scanned.push(entry);
+      if (entry.data.success) entry.data.link_preset.forEach((u) => log("     + " + u));
+    } catch (e) {
+      scanned.push({ no: i + 1, url: it.url, error: e.message || String(e) });
+      log("[X] gagal memindai " + it.url + " : " + (e.message || e));
+    }
+  }
+  const totalPreset = scanned.reduce(
+    (a, e) => a + ((e.data && e.data.link_preset && e.data.link_preset.length) || 0),
+    0
+  );
+  return {
+    ...CREDIT,
+    success: totalPreset > 0,
+    mode: "pencarian_kata_kunci",
+    input: target,
+    total_hasil: items.length,
+    hasil_pencarian: items.map(mapSearchItem),
+    semua_hasil_dipindai: scanned,
+    total_link_preset: totalPreset
+  };
+}
+
+async function main() {
+  const { flags, positional } = parseArgs(process.argv.slice(2));
+  if (flags.help || positional.length === 0) {
+    usage();
+    process.exit(positional.length === 0 ? 1 : 0);
+  }
+
+  const first = String(positional[0]).toLowerCase();
+  const rest = positional.slice(1);
+
+  if (first === "help") { usage(); return; }
+  if (first === "explore") { writeOut(await explore(rest[0] || 36), flags.out); return; }
+  if (first === "suggest") {
+    if (!rest[0]) { fail("Keyword suggest wajib diisi"); usage(); process.exit(2); }
+    writeOut(await suggest(rest.join(" ")), flags.out);
+    return;
+  }
+  if (first === "search") {
+    if (!rest[0]) { fail("Keyword search wajib diisi"); usage(); process.exit(2); }
+    writeOut(await runKeywordSearch(rest.join(" "), flags), flags.out);
+    return;
+  }
+  if (first === "find") {
+    if (!rest[0]) { fail("URL find wajib diisi"); usage(); process.exit(2); }
+    writeOut(await runFind(rest[0], flags), flags.out);
+    return;
+  }
+  if (first === "jelajah") { writeOut(await jelajah(null, rest[0] || 24), flags.out); return; }
+
+  // auto mode: link video atau kata kunci
+  const target = positional.join(" ").trim();
+  if (isVideoUrl(target)) {
+    writeOut(await runFind(target, flags), flags.out);
+  } else {
+    writeOut(await runKeywordSearch(target, flags), flags.out);
+  }
+}
+
+module.exports = { explore, suggest, search: runKeywordSearch, find: runFind, jelajah, apiFind, apiSearch, getHandshakeToken };
+
+if (require.main === module) {
+  main().catch((e) => {
+    fail(e && e.name === "ApiError" ? e.message : (e && (e.stack || e.message)) || String(e));
+    process.exit(1);
+  });
+}
